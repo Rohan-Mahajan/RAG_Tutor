@@ -344,7 +344,7 @@ create table pages (
   pdf_index int not null,                 -- 1-based index in the PDF file
   printed_label text,                     -- e.g. "47" or "xii"; nullable
   text text not null,
-  text_source text not null default 'native' check (text_source in ('native','ocr')),
+  text_source text not null default 'native' check (text_source in ('native','ocr_tesseract','ocr_gemini')),
   ocr_failed boolean default false,
   unique (document_id, pdf_index)
 );

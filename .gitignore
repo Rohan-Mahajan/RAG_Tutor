@@ -21,6 +21,10 @@ dist/
 eval/samples/*
 !eval/samples/.gitkeep
 
+# OCR cache and spike report
+.cache/
+report.json
+
 # tooling
 .vercel
 .DS_Store
