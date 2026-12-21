@@ -122,11 +122,11 @@ These override convenience. If a task conflicts with a principle, the principle 
 | Database | **Supabase Postgres + pgvector + Postgres full-text search** | One store for relational data, vectors, and keyword search |
 | File storage | **Supabase Storage** (private bucket) | Signed uploads, per-user folders |
 | Realtime progress | **Supabase Realtime** (or polling fallback) | Live ingestion progress |
-| Worker / backend | **Python 3.11 + FastAPI**, hosted on **Render (free web service)** or **Hugging Face Spaces (Docker)** | Heavy PDF work and long jobs need a real server, not serverless |
+| Worker / backend | **Python 3.12 + FastAPI** in Docker, hosted on **Render Free** (Web Service, Docker runtime) | Heavy PDF work and long jobs need a real server, not serverless. Render Free sleeps after 15 min idle; Hugging Face Spaces Docker needs PRO |
 | PDF parsing | **PyMuPDF (`pymupdf`)** for text, blocks, page images; **pdfplumber** as a table-extraction helper | Strong text and layout extraction |
-| OCR fallback | **Gemini vision on rasterized pages** (primary); **Tesseract** (optional offline fallback) | Handles scanned pages |
-| LLM | **Google Gemini API (free tier)**, default model `GEMINI_MODEL_SYNTH` (a Flash-class model), configurable | Long context, structured JSON output |
-| Embeddings | **Gemini embedding model** via `GEMINI_EMBED_MODEL`, configurable | Free tier, adequate for RAG |
+| OCR | **Tesseract** (`tesseract-ocr` + `pytesseract`, free, no quota) first; **Gemini vision** only when Tesseract is poor | Handles scanned pages. Tesseract first saves Gemini quota |
+| LLM | **Google Gemini API (free tier)** via the **`google-genai`** SDK (`from google import genai`); model names in env vars. **Groq** (`groq` SDK, `openai/gpt-oss-20b` or `120b`) as fallback | Long context, structured JSON output. Primary free tier may use content to improve Google products; Groq does not train on inputs |
+| Embeddings | **Gemini embedding model** via `GEMINI_EMBED_MODEL` (`gemini-embedding-2` or `gemini-embedding-001`), `output_dimensionality=768` | Free tier, adequate for RAG. Set `EMBED_DIM=768` |
 | Fuzzy matching | **rapidfuzz** | Quote verification |
 | Job queue | **Postgres `jobs` table polled by the worker** (`SELECT ... FOR UPDATE SKIP LOCKED`) | No Redis needed, free |
 | PDF viewer (in-app) | **react-pdf (pdf.js)** | Jump to a page, highlight region/quote |
@@ -154,7 +154,7 @@ flowchart LR
         RT[Realtime]
     end
 
-    subgraph Worker["Worker API (FastAPI on Render / HF Spaces)"]
+    subgraph Worker["Worker API (FastAPI on Render Free)"]
         POLL[Job Poller]
         ING[Ingestion: PyMuPDF + OCR]
         SYN[Synthesis Engine]
@@ -194,7 +194,7 @@ flowchart LR
                                     ^      ^
         job row created             |      | verified items, chunks, embeddings
                                     |      |
-                         [Worker: FastAPI on Render/HF]
+                         [Worker: FastAPI on Render Free]
                           1 poll jobs
                           2 PyMuPDF extract + scanned detect + OCR
                           3 page map, chunk, embed
@@ -707,7 +707,7 @@ nursedeck/
 │  ├─ lib/{supabase.ts,schemas.ts,api.ts,format.ts}
 │  ├─ public/{manifest.webmanifest,icons/}
 │  └─ tests/
-├─ worker/                      # FastAPI (Render / HF Spaces Docker)
+├─ worker/                      # FastAPI (Render Free, Docker)
 │  ├─ Dockerfile
 │  ├─ requirements.txt
 │  ├─ app/
@@ -740,226 +740,460 @@ SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=         # server only, never in browser
 SUPABASE_JWT_SECRET=
 GEMINI_API_KEY=
-GEMINI_MODEL_SYNTH=                # configurable Flash-class model
-GEMINI_MODEL_OCR=
-GEMINI_EMBED_MODEL=
-EMBED_DIM=768
+GEMINI_MODEL_SYNTH=gemini-3.8-flash        # confirm free list in AI Studio
+GEMINI_MODEL_FAST=gemini-3.5-flash-lite    # OCR fallback, RAG, simple explanations
+GEMINI_EMBED_MODEL=gemini-embedding-2      # or gemini-embedding-001
+GROQ_API_KEY=                              # fallback provider
+GROQ_MODEL=openai/gpt-oss-20b              # or openai/gpt-oss-120b
+EMBED_DIM=768                              # output_dimensionality for embeddings
+GEMINI_RPM=                                # from AI Studio rate-limit page
+GEMINI_TPM=
 QUOTE_MATCH_THRESHOLD=92
-MAX_PDF_MB=50
+MAX_PDF_MB=25                              # 1 GB Supabase storage = about 40 files
 MAX_PAGES=250
 DAILY_TOKEN_BUDGET_PER_USER=
 RETRIEVAL_MIN_SCORE=
 SYNTH_PAGES_PER_CALL=8
+PORT=10000                                 # Render sets this; default is 10000
 ```
 
 ## 14. Development Phases (step by step)
 
-> Execute in order. After each phase, run the acceptance checks, commit, and write a short note in `CHANGELOG.md`.
+> Execute in order. After each phase, run its acceptance checks, commit, and write a short note in `CHANGELOG.md`.
+> Phases 0–9 build the core app. Phase 10 adds the low-cost extras from `SUGGESTIONS.md`.
+> Steps and limits below were checked on 21 Dec 2026 against official docs and current SDKs (links in Section 16 and `SUGGESTIONS.md` §7). Free tiers change. At the start of each phase, re-read the links in `docs/free-tier-limits.md` and update env values, not code.
+
+### 14.0 Fixed decisions for every phase
+
+| Topic | Decision (checked 21 Dec 2026) |
+|---|---|
+| Web | Next.js 16 (App Router, Turbopack), TypeScript, Tailwind, shadcn/ui. Needs Node.js 20.9 or newer. Deploy on Vercel Hobby. |
+| Worker | Python 3.12 + FastAPI in Docker on **Render Free**: 0.1 CPU, 512 MB RAM, 750 instance hours/month, sleeps after 15 minutes idle, wakes in about 1 minute. Hugging Face Spaces Docker is not free for a free account (needs PRO), so do not use it. |
+| Worker port | Bind `0.0.0.0` and read `$PORT` (Render default is 10000). A wrong host or port makes the deploy fail with "no open ports detected". |
+| LLM SDK | Use **`google-genai`**: `from google import genai`, `client = genai.Client()`. The old `google-generativeai` package (`import google.generativeai`) has no support since Nov 2025. |
+| Text models | Env vars only. Starting values: `GEMINI_MODEL_SYNTH=gemini-3.8-flash`, `GEMINI_MODEL_FAST=gemini-3.5-flash-lite`. Confirm the free list in AI Studio in Phase 0. |
+| Embeddings | `GEMINI_EMBED_MODEL=gemini-embedding-2` (or `gemini-embedding-001`), `output_dimensionality=768`, `EMBED_DIM=768`. Both models default to 3072 dims; the docs recommend 768, 1536 or 3072. Input limits: embedding-001 takes 2048 tokens, embedding-2 takes 8192 tokens. |
+| Fallback LLM | Groq via the `groq` Python SDK. `GROQ_MODEL=openai/gpt-oss-20b` (fast) or `openai/gpt-oss-120b` (better). Free plan, read on the day from the console Limits page: about 10–30 RPM, 100–1,000 RPD, 8K TPM, 200K TPD. Do not use `llama-3.3-70b-versatile` or `llama-3.1-8b-instant` (enterprise-only since Aug 2026). |
+| OCR | Tesseract first (`tesseract-ocr` apt package + `pytesseract` wrapper). Gemini vision only when Tesseract text is poor. |
+| Gemini limits and data use | Exact free RPM/RPD are shown only in AI Studio, per project. Daily limit resets at midnight Pacific time (about 12:30–13:30 IST). Free-tier content may be used to improve Google products. Groq does not train on inputs. Tell the user before the first upload. |
+| Database | Supabase Free: 2 projects, 500 MB database, **1 GB file storage**, project pauses after 7 days idle. Enable `vector` with schema `extensions`; HNSW index works for 768-dim vectors. |
+| PWA | Next.js 16 builds with Turbopack. Use **`@serwist/turbopack`**. Do not use `next-pwa` (unmaintained) or `@serwist/next` (works only with `next build --webpack`). |
+| Secrets | Gemini, Groq and the Supabase service-role key stay in the Render worker env. The browser gets only `NEXT_PUBLIC_*` values. |
 
 ---
 
-### Phase 0 — Foundation and Setup
+### Phase 0 — Skeleton, keys and free-tier baseline
 
-**Goal:** Empty but deployable skeleton across all services.
+**Goal:** an empty but deployable web app, worker and database, with every key and model checked by a smoke test.
 
-Steps:
+**Steps**
 
-1. Create the monorepo structure from Section 13.3.
-2. Create a Supabase project. Enable `vector` and `pg_trgm`. Create the private `pdfs` bucket.
-3. Initialize `web/` with Next.js + TypeScript + Tailwind + shadcn/ui. Set dark theme as default.
-4. Initialize `worker/` with FastAPI, a `/health` endpoint, and a Dockerfile.
-5. Add `.env.example` files for both apps. Never commit secrets.
-6. Add GitHub Actions: web lint+typecheck, worker `ruff` + `pytest`.
-7. Deploy `web/` to Vercel and `worker/` to Render (Docker) or Hugging Face Spaces. Confirm `/health` is reachable.
-8. Write `docs/free-tier-limits.md` by **checking each provider's current free-tier limits** (Gemini rate and token limits and data-use terms, Supabase storage and file size caps and inactivity pause, Vercel function timeouts, Render/HF sleep behavior). Do not assume numbers.
+1. Install Node.js 20.9+, Python 3.12, Git, Docker (for local tests), and use the CLI as `npx supabase@latest`.
+2. Create the monorepo folders from Section 13.3 (`web/`, `worker/`, `supabase/migrations/`, `.github/workflows/`, `docs/`).
+3. Create the web app (Turbopack is the default build):
+   ```bash
+   npx create-next-app@latest web --ts --tailwind --eslint --app --no-src-dir --import-alias "@/*" --use-npm
+   cd web
+   npx shadcn@latest init
+   npx shadcn@latest add button card tabs sheet badge dialog progress
+   ```
+   Make dark the default theme (`.dark` on `<html>`).
+4. Create the worker skeleton:
+   ```bash
+   python -m venv worker/.venv && source worker/.venv/bin/activate
+   pip install fastapi "uvicorn[standard]" pymupdf pdfplumber pytesseract pillow rapidfuzz supabase google-genai groq pydantic httpx python-multipart
+   pip freeze > worker/requirements.txt
+   ```
+   `worker/app/main.py` has `GET /health` returning `{"status": "ok"}`. CORS allows only the web origin.
+5. Add `worker/Dockerfile`:
+   ```dockerfile
+   FROM python:3.12-slim
+   ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+   RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr \
+       && rm -rf /var/lib/apt/lists/*
+   WORKDIR /app
+   COPY requirements.txt .
+   RUN pip install --no-cache-dir -r requirements.txt
+   COPY app ./app
+   CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}"]
+   ```
+   Test locally: `docker build -t nursedeck-worker worker`, then `docker run --rm -p 10000:10000 -e PORT=10000 nursedeck-worker`, then open `http://localhost:10000/health`.
+6. Create one free Supabase project. Add a first migration with extensions and the private bucket:
+   ```sql
+   create extension if not exists vector with schema extensions;
+   create extension if not exists pg_trgm with schema extensions;
+   insert into storage.buckets (id, name, public) values ('pdfs', 'pdfs', false)
+     on conflict (id) do nothing;
+   ```
+   Link and push with the CLI (v3 syntax):
+   ```bash
+   npx supabase login
+   npx supabase link --project-ref <project-ref>
+   npx supabase db push --dry-run --remote
+   npx supabase db push --remote
+   ```
+   `--linked` and `--project-ref` on `db push` are deprecated in CLI v3; use `--remote`.
+7. Create keys:
+   - Gemini: make a key in Google AI Studio. Open the Rate limits page for the project and write down today's free models and limits.
+   - Groq: make a key at console.groq.com/keys. Write down today's Free plan limits from console.groq.com/settings/limits.
+   - Put keys only in local `worker/.env` (gitignored) and in Render env vars.
+8. Write a smoke script `worker/app/llm/smoke.py` that calls each service and fails loudly:
+   - Gemini text with JSON output:
+     ```python
+     from google import genai
+     client = genai.Client()  # reads GEMINI_API_KEY
+     resp = client.models.generate_content(
+         model=os.environ["GEMINI_MODEL_FAST"],
+         contents='Return JSON: {"ok": true, "echo": "hi"}',
+         config={"response_mime_type": "application/json",
+                 "response_json_schema": {"type": "object",
+                     "properties": {"ok": {"type": "boolean"}, "echo": {"type": "string"}},
+                     "required": ["ok", "echo"]}},
+     )
+     ```
+     Pydantic classes also work: pass the class to `response_schema` and read `resp.parsed`. If `response_schema` rejects a schema, use `response_json_schema=MyModel.model_json_schema()`.
+   - Embeddings:
+     ```python
+     from google.genai import types
+     emb = client.models.embed_content(
+         model=os.environ["GEMINI_EMBED_MODEL"], contents=["test"],
+         config=types.EmbedContentConfig(output_dimensionality=768,
+                                         task_type="RETRIEVAL_DOCUMENT"),
+     )
+     assert len(emb.embeddings[0].values) == 768
+     ```
+   - Groq:
+     ```python
+     from groq import Groq
+     out = Groq().chat.completions.create(
+         model=os.environ["GROQ_MODEL"],
+         messages=[{"role": "user", "content": "Reply with the word ok"}],
+     )
+     ```
+   Run it locally and once in the Render Shell.
+9. Deploy:
+   - Web: import the repo in Vercel (Hobby plan), root directory `web`, add `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_WORKER_URL`.
+   - Worker: Render → New → Web Service → Docker. Root Directory `worker`; Dockerfile Path `./Dockerfile` (or `worker/Dockerfile` if root is the repo root); Instance Type **Free**; Health Check Path `/health`; add all worker env vars.
+   - Confirm the cold start: the first request after 15 idle minutes takes about 1 minute.
+10. CI: `.github/workflows/ci.yml` runs web lint, typecheck and build, and worker `ruff` + `pytest`. Keep `keepalive.yml` for Phase 9.
+11. Write `docs/free-tier-limits.md`: date checked, today's numbers, source links from `SUGGESTIONS.md` §7.
 
-**Acceptance:** Web deploys; worker `/health` returns 200 from the web app; limits doc exists with source links.
+**Acceptance**
+
+- `curl -s https://<worker>.onrender.com/health` returns 200 (wait for the wake-up on the first call).
+- The smoke script passes locally and in the Render Shell; it prints the embedding length and the reply from Groq.
+- `docs/free-tier-limits.md` has today's limits and links.
+- The Vercel URL shows the skeleton with no console errors.
 
 ---
 
-### Phase 1 — Parsing Spike (de-risk first)
+### Phase 1 — Parsing spike (de-risk first)
 
-**Goal:** Prove text, table, and dosage extraction works on real PDFs before building anything else.
+**Goal:** prove text, OCR and table extraction on real nursing PDFs before building any UI.
 
-Steps:
+**Steps**
 
-1. Collect 3 to 5 sample nursing PDFs (include one with heavy tables, one scanned, one with two-column layout). Put them in `eval/samples/` (gitignored if copyrighted).
-2. Write `worker/app/ingest/extract.py`: per-page text with PyMuPDF using block-order sorting; record `chars_per_page`.
-3. Implement scanned-page detection (e.g., fewer than N characters or image-dominant page).
-4. Implement `ocr.py`: rasterize at ~150–200 DPI, send to Gemini vision, return text. Cache by (file hash, page).
-5. Implement `pagemap.py`: detect printed page labels (header/footer numbers, roman numerals); store `pdf_index` and `printed_label`. Fall back to `printed_label = null`.
-6. Implement `tables.py`: use pdfplumber to detect tables; output as structured rows when confident; otherwise leave as text.
-7. Create a CLI script `python -m app.ingest.spike path.pdf` that prints per-page stats and dumps a JSON report.
-8. Manually inspect 20 pages per sample, especially drug tables. Write findings in `docs/parsing-findings.md`.
-9. **Decision gate:** If native text extraction is poor for tables, add a "send page images to Gemini for table extraction" path for pages flagged as table-heavy.
+1. Collect 3–5 sample PDFs: one table-heavy, one scanned, one two-column, one mixed. Keep them in `eval/samples/` (gitignored if copyrighted).
+2. `extract.py`: PyMuPDF page text in block order. Record `chars_per_page` and image count. Flag a page as scanned when it has fewer than 100 characters and at least one image.
+3. `ocr.py`, in this order:
+   1. Rasterize one page at a time with PyMuPDF at 200–300 DPI, then free the image (the worker has 512 MB RAM and 0.1 CPU).
+   2. Run Tesseract: `pytesseract.image_to_string(img, lang="eng")`. For table-like pages also try `config="--psm 6"`.
+   3. Measure quality: word count and mean confidence from `pytesseract.image_to_data`.
+   4. If quality is poor (for example mean confidence below 60), send the page image to Gemini vision with `GEMINI_MODEL_FAST`.
+   5. Store `text_source` as `native`, `ocr_tesseract` or `ocr_gemini` (extend the `pages` check constraint to match).
+   6. Cache OCR results by (file hash, page) so a retry never pays twice.
+   Continuous: Tesseract is free and has no quota, so try it first. On 0.1 CPU a scanned page can take tens of seconds; measure it and write the number down.
+4. `pagemap.py`: read printed page labels from header/footer or bookmarks. If absent, store null.
+5. `tables.py`: pdfplumber table rows. If a table is not confident, keep the text. Route table-heavy pages to Gemini vision if the text path fails.
+6. Add the CLI `python -m app.ingest.spike path.pdf`. It prints per-page stats and writes `report.json`.
+7. Inspect 20 pages per sample by hand, especially drug tables. Write `docs/parsing-findings.md`.
+8. **Decision gate:** if native text is poor on table pages, make vision the default for pages flagged table-heavy. If Tesseract is too slow on Free CPU, document the seconds/page and use Tesseract only on pages with little text, or switch to Gemini vision first and watch the quota.
 
-**Acceptance:** On the samples, ≥95% of pages extracted with readable text; dosage tables are either correctly structured or routed to the vision path; findings documented.
+**Acceptance**
 
----
-
-### Phase 2 — Database, Auth, Upload
-
-**Goal:** A signed-in user can upload a PDF and see it in their library.
-
-Steps:
-
-1. Apply all migrations from Section 10 including RLS and storage policies.
-2. Implement Supabase Auth in `web/` (email magic link + Google). Protect routes.
-3. Build the Library page with `UploadCard`: validate type and size (`MAX_PDF_MB`), compute SHA-256 client-side, upload via signed URL to `pdfs/{user_id}/{document_id}.pdf`.
-4. On success, insert `documents` (status `queued`) and a `jobs` row (`type=ingest`).
-5. If the hash already exists for the user, skip upload and open the existing document.
-6. Show the document list with status badges.
-7. Write RLS tests: user A cannot read user B's document, pages, items, or storage objects.
-
-**Acceptance:** Upload works on mobile and desktop; duplicate upload reuses; RLS tests pass.
+- 95% or more of pages extract to readable text on the samples.
+- Dosage tables are either structured or routed to the vision path.
+- `docs/parsing-findings.md` has seconds per page, OCR source chosen per sample page, and Gemini call counts.
 
 ---
 
-### Phase 3 — Ingestion Worker
+### Phase 2 — Database, auth, upload
 
-**Goal:** Worker turns an uploaded PDF into pages, chunks, embeddings, and an outline.
+**Goal:** a signed-in user can upload a PDF, see it in the library, and delete it.
 
-Steps:
+**Steps**
 
-1. Implement `poller.py`: claim jobs with `FOR UPDATE SKIP LOCKED`, set `running`, update `progress` (`{stage, percent, message}`), retry up to 3 times with backoff, mark `failed` with an error message.
-2. Implement ingestion stages in order: download PDF → extract/OCR pages → page map → tables → chunking → embeddings → outline.
-3. **Chunking:** split along headings when detected, else ~800–1000 tokens with 100 token overlap; never split a table row; every chunk stores `page_start`/`page_end`.
-4. **Embeddings:** batch calls through `llm/gemini.py` with rate limiting; store vectors; tsvector is auto-generated.
-5. **Outline:** try PDF bookmarks/TOC first; else detect headings by font size/weight; else fall back to fixed windows of ~10 pages with LLM-generated titles. Create `sections` rows (target 8–20 sections for a 150-page PDF).
-6. Implement `llm/ratelimit.py` (token bucket by RPM and TPM from env), `llm/usage.py` (log to `usage_log`), and a per-user daily budget guard.
-7. Set `documents.status='outline_ready'` once sections exist.
-8. Make every stage **idempotent and resumable** (skip pages/chunks that already exist).
-9. Web: `ProgressTracker` subscribes to Realtime on `jobs`/`documents`; show stage names in plain language.
+1. Write migrations from Section 10 plus extensions, bucket and RLS policies. Set `chunks.embedding` to `vector(768)` to match `EMBED_DIM`. Keep the HNSW index. Push with `npx supabase db push --remote` after `--dry-run`.
+2. Add email magic-link auth (Google optional) in `web/`. Protect `/` and `/d/*`.
+3. Build the Library page and `UploadCard`:
+   - Check type `application/pdf`, size ≤ `MAX_PDF_MB` (default 25 so 1 GB storage holds about 40 files), and the `%PDF-` magic bytes.
+   - Compute SHA-256 in the browser (`crypto.subtle`).
+   - Get a signed upload URL and upload to `pdfs/{user_id}/{document_id}.pdf`.
+4. Insert a `documents` row (`queued`) and a `jobs` row (`ingest`). If the hash already exists for this user, open the old document and spend nothing.
+5. Add Settings → storage used, and **Delete document** now (remove the storage object and all rows). This is the main control for the 1 GB storage limit.
+6. Add RLS tests: user A cannot read or delete user B's rows or files. The service-role key is worker-only.
 
-**Acceptance:** A 150-page PDF ingests end to end within free-tier limits; killing the worker mid-job and restarting resumes without duplicates; outline appears in the UI.
+**Acceptance**
+
+- Upload works on a phone and on a laptop; duplicate upload reuses the old document.
+- Delete removes the storage object and all rows.
+- RLS tests pass.
 
 ---
 
-### Phase 4 — Synthesis + Verification
+### Phase 3 — Ingestion worker on Render
 
-**Goal:** Produce verified dashboard items per section.
+**Goal:** the worker turns an uploaded PDF into pages, chunks, embeddings and an outline, and stays awake for the whole job.
 
-Steps:
+**Steps**
 
-1. Implement `verify/` modules exactly as Section 12, with unit tests first (TDD). Include test cases: exact quote, hyphenation break, smart quotes, wrong page by ±1, fabricated quote, altered dose (`50 mg` vs `500 mg`), intuition with digits.
-2. Implement `synth/runner.py`: for each section, build the prompt from the section's pages (batch by `SYNTH_PAGES_PER_CALL`, merge results), call Gemini with the JSON schema, validate with Pydantic, retry once on schema failure.
-3. Run verification on every item; write to `items` with status and detail.
-4. Merge duplicates across page batches (same drug + same indication, same test name).
-5. Mark `high_yield` per prompt rule 7; additionally boost items with citations on pages containing emphasis markers.
-6. Generate flashcards from verified items (Section 11.4).
-7. Update `sections.status` and emit progress after each section; the whole document completes by setting `documents.status='ready'` and writing `stats`.
-8. Cache: never re-synthesize a document with an identical hash for the same user; store token usage.
-9. Run synthesis on all samples; log verified/partial/failed rates to `eval/report.md`.
+1. **Poller:** claim jobs with `SELECT ... FOR UPDATE SKIP LOCKED`; mark `running`; write `progress`; retry up to 3 times with backoff; mark `failed` with a clear error. Run it as a FastAPI background task in the same process. Render background workers and cron jobs are not free, so do not split them out.
+2. **Stay awake during a job:** Render spins down a Free service after 15 minutes without inbound traffic, and background work does not count as traffic. Therefore the web app polls `GET /documents/{id}/progress` every 20 seconds while a job is active. This request keeps the instance awake.
+3. **Stages, idempotent and resumable, in order:** download the PDF from Storage (service role) → extract/OCR pages (skip pages that already exist) → page map → tables → chunk → embeddings → outline. Store the file hash; same hash means reuse, no new calls.
+4. **Chunking:** split at headings when found, else about 800–1000 tokens with 100-token overlap. Never split a table row. Store `page_start` and `page_end`. Chunks of 1000 tokens fit both embedding models (limits 2048 and 8192 tokens).
+5. **Embeddings:** batch about 16–32 chunks per call:
+   ```python
+   emb = client.models.embed_content(
+       model=os.environ["GEMINI_EMBED_MODEL"], contents=batch,
+       config=types.EmbedContentConfig(output_dimensionality=int(EMBED_DIM),
+                                       task_type="RETRIEVAL_DOCUMENT"),
+   )
+   ```
+   Write `emb.embeddings[i].values` to `chunks.embedding`. Retry 429 with the delay from the error. When a daily limit is reached, stop cleanly and let the next run resume.
+6. **Outline:** PDF bookmarks/TOC first, else headings by font size or weight, else fixed windows of about 10 pages with LLM-made titles. Target 8–20 sections for a 150-page PDF.
+7. **Rate limiting and usage:** `llm/ratelimit.py` (token bucket from env `GEMINI_RPM`, `GEMINI_TPM`), `llm/usage.py` logs tokens to `usage_log`, and a per-user daily budget guard. Because Google does not publish free-tier RPM/RPD, the limiter numbers come from `docs/free-tier-limits.md` (read in AI Studio). Start conservative and tune after the first real run.
+8. **Progress UI:** plain-language stage names. Polling every 20 seconds is the default. Use Supabase Realtime only if it is reliable on the free project.
+9. **Memory discipline:** one page at a time, never hold all page images, close the PDF, avoid loading the whole file into several copies.
+10. **Cold start:** the web pings `/health` on app open and shows "Waking the server (up to ~1 minute)" and retries.
 
-**Acceptance:** Verification unit tests pass; on samples, ≥95% of displayed (verified) citations are valid; zero intuition items with digits; failed items are hidden.
+**Acceptance**
+
+- A 150-page text PDF runs end to end on Render Free in one study session. Write time, chunk count and token count to `docs/ingest-notes.md`.
+- Stop the Render service mid-job, then open the app again: the job resumes without duplicate pages or chunks.
+- A scanned sample PDF ingests; each page records its OCR source.
+- The web polls every 20 seconds and the instance does not sleep mid-job.
+
+---
+
+### Phase 4 — Synthesis + verification
+
+**Goal:** produce verified dashboard items for every section.
+
+**Steps**
+
+1. Write `verify/` with unit tests first (cases in Section 15).
+2. `synth/runner.py`: for each section, build the prompt from that section's pages (batch `SYNTH_PAGES_PER_CALL`, default 8) and call Gemini with structured output:
+   ```python
+   resp = client.models.generate_content(
+       model=os.environ["GEMINI_MODEL_SYNTH"],
+       contents=prompt,
+       config={
+           "response_mime_type": "application/json",
+           "response_schema": SectionSynthesis,   # Pydantic model from Section 11
+           "system_instruction": SYNTH_SYSTEM_PROMPT,
+       },
+   )
+   data = resp.parsed
+   ```
+   Validate with Pydantic again. Retry once on schema or parse errors. If a schema is rejected, send `response_json_schema=SectionSynthesis.model_json_schema()` instead. Keep the prompt rules from Section 11.2.
+3. Run verification on every item. Store `verification_status` and detail. Failed items are hidden from the dashboard.
+4. Merge duplicates across page batches (same drug + indication, same test name).
+5. Mark `high_yield` by the prompt rule and emphasis markers on cited pages.
+6. Update `sections.status`, then set `documents.status='ready'` and write `stats` (verified, partial, failed, tokens).
+7. Never re-synthesize the same hash. Log token usage.
+8. **Quota behavior:** on a 429 or daily-limit error, finish the current section, keep the sections done, set the job back to `queued` with "Daily free limit reached. Will continue automatically." and retry after the reset, or when the user taps Continue. The Gemini daily reset is midnight Pacific time (about 12:30–13:30 IST).
+9. **Estimate before spending:** show "This PDF will use about X% of today's free quota". Estimate = sections × batches + embedding batches + Gemini-vision pages. If it is too high, process the first N sections tonight and the rest after the reset.
+10. Run on all samples and write verified/partial/failed rates to `eval/report.md`.
+
+**Acceptance**
+
+- Verification unit tests pass.
+- 95% or more of displayed citations are valid on the samples.
+- Zero intuition items with digits, units or drug names.
+- Failed items never appear on the dashboard.
+- An exhausted key or forced 429 pauses the job cleanly and resumes later without repeating finished sections.
 
 ---
 
 ### Phase 5 — Topic Master Dashboard UI
 
-**Goal:** Fast, scannable, tired-user-friendly dashboard.
+**Goal:** a fast, scannable dashboard for a tired user.
 
-Steps:
+**Steps**
 
-1. Build `/d/[id]` with header (title, pages, "Verified X of Y facts", High-yield toggle, disclaimer strip).
-2. Section nav: sticky horizontal chips on mobile; sidebar on desktop.
+1. Build `/d/[id]` with header (title, page count, "Verified X of Y facts", High-yield toggle, disclaimer strip).
+2. Section navigation: sticky chips on mobile, sidebar on desktop.
 3. Components:
-   - `ClinicalTable` (horizontal scroll with sticky first column on mobile)
-   - `DosageSheet` (card grid: drug, dose, route, frequency, max dose, nursing note)
+   - `ClinicalTable` (horizontal scroll with a sticky first column on mobile)
+   - `DosageSheet` (drug, dose, route, frequency, max dose, nursing note)
    - `LabTable`
    - `RedFlagCallout` (red, icon, bold sign, short action)
-   - `MnemonicCard` (tier badge: Source / Derived)
-   - `IntuitionCallout`: visually distinct (dashed border, different background, icon), mandatory title **"Memory Story / Intuition — Do Not Quote in Exam"**, never has page chips
-   - `PageChip` → opens `SourceDrawer` (quote, page label vs. PDF index, "Open in PDF")
-4. Skeleton loading for sections still processing; sections fill in live via Realtime.
-5. "Check source" warning chip for `partial` items.
-6. High-yield toggle filters to `high_yield=true` items.
-7. UX: dark default, light optional, min 44px tap targets, font scale control, no horizontal page scroll, keyboard accessible, WCAG AA contrast.
-8. Build the in-app PDF viewer with react-pdf opening at a requested page.
-9. Add a "Pages we couldn't read" panel for OCR failures.
+   - `MnemonicCard` (Source / Derived badge)
+   - `IntuitionCallout`: dashed border, different colour, mandatory title **"Memory Story / Intuition — Do Not Quote in Exam"**, no page chips
+   - `PageChip` → `SourceDrawer` (quote, printed page vs PDF index, "Open in PDF")
+4. Skeletons for sections not done yet; sections fill in as the worker finishes; the progress poller from Phase 3 runs while the page is open.
+5. "Check source" chip for `partial` items.
+6. High-yield toggle filters to `high_yield=true`.
+7. UX: dark default, light option, minimum 44px tap targets, font scale control, no horizontal page scroll, keyboard accessible, WCAG AA contrast.
+8. In-app PDF viewer with react-pdf (pdf.js), opened at a page.
+9. "Pages we could not read" panel for OCR failures.
 
-**Acceptance:** Lighthouse mobile performance and accessibility ≥ 90 on the dashboard; every non-intuition item has a working page chip; intuition callout is visually unmistakable in screenshot tests.
+**Acceptance**
+
+- Lighthouse mobile performance and accessibility ≥ 90 on the dashboard.
+- Every non-intuition item has a working page chip.
+- The intuition callout is clearly different in a screenshot test.
 
 ---
 
 ### Phase 6 — Clinical RAG Q&A
 
-**Goal:** Grounded Q&A with refusal.
+**Goal:** grounded Q&A with citations and refusal, with a free fallback provider.
 
-Steps:
+**Steps**
 
-1. Implement `rag/retrieve.py`: FTS top 20 (`websearch_to_tsquery`), vector top 20, fuse with Reciprocal Rank Fusion (k=60), take top 6. Also exact-match boost for drug names and lab abbreviations.
-2. Define `RETRIEVAL_MIN_SCORE` using the golden set (Phase 8); below it → `not_found` without calling the LLM.
-3. Implement `rag/answer.py` with prompt 11.3, JSON schema, and verification 12.7.
-4. Implement `/ask` with JWT auth, per-user rate limiting, and logging to `messages`.
-5. Build the Ask UI: suggested-question chips (from `suggested_question` items), text input, answer as bullets with page chips, source snippet under each bullet, "Not found in this PDF" card with a "Search keyword in PDF" button.
-6. Handle prompt-injection text inside PDFs: wrap context in delimiters and instruct the model to treat it as data.
-7. Add a visible "N statements removed because they couldn't be verified" line when applicable.
+1. `rag/retrieve.py`: FTS top 20 with `websearch_to_tsquery`, vector top 20, fuse with Reciprocal Rank Fusion (k=60), keep top 6. Add an exact-match boost for drug names and lab abbreviations. Embed the question with `task_type="RETRIEVAL_QUERY"` and the same `output_dimensionality=EMBED_DIM` as the chunks.
+2. Set `RETRIEVAL_MIN_SCORE` from the golden set (Phase 8). Below it, return `not_found` with no LLM call.
+3. `rag/answer.py` with prompt 11.3 and the JSON schema. Use `GEMINI_MODEL_FAST` first. On 429 or quota errors, fall back to Groq `GROQ_MODEL` (`openai/gpt-oss-20b`). Ask for JSON in the prompt and validate with Pydantic. Groq Free allows 8K tokens per minute: for the fallback send at most 5 chunks of 600 tokens or fewer. The same verification and `not_found` rules apply to both providers. Never use model memory.
+4. `/ask` with JWT auth, a per-user rate limit, and logging to `messages`.
+5. Ask UI: suggested-question chips, text input, answer bullets with page chips, source snippet under each bullet, "Not found in this PDF" card with a "Search keyword in PDF" button.
+6. Prompt-injection defense: wrap PDF text in delimiters and tell the model the context is data only.
+7. Show "N statements removed because they could not be verified" when bullets are dropped.
+8. Log which provider answered in `usage_log` so you can see when Groq carried load.
 
-**Acceptance:** On the golden Q&A set, in-scope questions are answered with valid citations; out-of-scope questions (e.g., unrelated topics, questions about content not in the PDF) return `not_found` ≥95% of the time.
+**Acceptance**
 
----
-
-### Phase 7 — Study Modes and Night UX
-
-**Goal:** Active recall and reliable use on tired, flaky-network sessions.
-
-Steps:
-
-1. Build `/d/[id]/study`: flashcards by section, "Got it / Again" with simple intervals (1d, 3d, 7d), daily "Due today" count on the library page.
-2. Quick quiz: 5-question multiple choice generated programmatically from verified lab and dosage items (distractors taken from other verified values in the same document, never invented).
-3. PWA: manifest, icons, service worker caching app shell and last-opened dashboards (stale-while-revalidate). Offline banner.
-4. Add completion notifications (in-app toast; optional Web Push only if free and simple).
-5. "Quick revise" mode: High-yield items only, one card at a time, swipe navigation.
-6. Settings: delete a document and all its derived data; delete account.
-
-**Acceptance:** App installs as PWA; a previously opened dashboard loads offline; flashcards only use verified items.
+- On the golden Q&A set, in-scope questions get answers with valid citations.
+- Out-of-scope questions return `not_found` 95% or more of the time.
+- With Gemini forced to fail (bad key in a local test), RAG still answers through Groq and still verifies quotes and numbers.
 
 ---
 
-### Phase 8 — Evaluation Harness
+### Phase 7 — Study modes, PWA and night UX
 
-**Goal:** Make quality measurable, with go/no-go thresholds.
+**Goal:** active recall and reliable use on a tired night with flaky network.
 
-Steps:
+**Steps**
 
-1. Create `eval/golden/<doc>.yaml` with ~50 hand-annotated facts per sample PDF: `{type, expected_value, page_pdf, quote}` covering dosages, lab values, red flags, and 10 Q&A pairs (including 5 out-of-scope questions).
-2. Implement `eval/run_eval.py` producing `eval/report.md` with:
-   - **Citation validity** (quote exists on cited page)
-   - **Numeric fidelity** (displayed doses and values equal the source)
-   - **Coverage** (share of golden facts captured)
-   - **Refusal correctness** (out-of-scope → not_found)
-   - **Intuition safety** (zero digits or drugs)
-   - Token usage and wall-clock time per document
-3. Go/no-go thresholds (adjust only with a written reason):
-   - Citation validity ≥ 95%
-   - Numeric fidelity ≥ 98%
-   - Intuition safety = 100%
-   - Refusal correctness ≥ 95%
-   - Coverage ≥ 70% (informational for MVP)
-4. If dosage fidelity is below target, change the UI for dosage/lab sections to show the **verbatim source table or quote** instead of a model-rewritten cell.
-5. Wire a small eval smoke test into CI (using a short sample).
+1. `/d/[id]/study`: flashcards by section, "Got it / Again" with intervals 1, 3 and 7 days, and "Due today" on the library page. Cards come only from verified items (Section 11.4).
+2. Quick quiz: 5 multiple-choice questions built from verified lab and dosage items. Wrong options come from other verified values in the same document, never invented.
+3. PWA with Serwist on Turbopack:
+   ```bash
+   cd web
+   npm i -D @serwist/turbopack esbuild serwist
+   ```
+   - Wrap `next.config.ts` with `withSerwist` from `@serwist/turbopack`.
+   - Add `app/serwist/[path]/route.ts` that exports `dynamic`, `dynamicParams`, `revalidate`, `generateStaticParams` and `GET` from `createSerwistRoute({ swSrc: "app/sw.ts", useNativeEsbuild: true })`.
+   - Add `app/sw.ts` with a `Serwist` instance: `NetworkFirst` for `/d/*` HTML and dashboard data reads, `StaleWhileRevalidate` for static assets. Register only in production.
+   - Add `app/manifest.ts` (name, icons, `display: "standalone"`, dark colours).
+   Do not use `next-pwa` (unmaintained) or `@serwist/next` (webpack only).
+4. Offline banner. A dashboard opened once stays readable offline. Buttons that need the network are disabled offline.
+5. "Quick revise" high-yield mode, one card at a time. Completion toast.
+6. Settings: theme, font scale, storage used, delete document, delete account.
 
-**Acceptance:** Report generated; thresholds met or a documented mitigation is in place.
+**Acceptance**
+
+- The app installs as a PWA on Android and iPhone.
+- A dashboard opened once loads from cache in airplane mode.
+- The service worker is not active in development.
+- Cards come only from verified items.
 
 ---
 
-### Phase 9 — Hardening, Deployment, Pilot
+### Phase 8 — Evaluation harness
 
-**Goal:** Ready for 3–10 pilot users.
+**Goal:** measure quality and cost with clear go/no-go thresholds.
 
-Steps:
+**Steps**
 
-1. Security review: RLS tests, service key only on worker, JWT verification, file type sniffing (magic bytes), size and page limits, rate limits, CORS restricted to the web origin.
-2. Observability: structured logs in worker, error boundary in web, simple admin page (service-role gated) showing jobs, failures, token usage per user.
-3. Quota UX: show a friendly "Daily free analysis limit reached, resume tomorrow" state.
-4. Cold-start handling: web pings `/health` on app open; show wake-up message.
-5. Add onboarding: a 3-screen intro explaining Source vs Derived vs Intuition, and the disclaimer. Require acceptance of terms once.
-6. Add a feedback button on every item ("Wrong / unclear") writing to a `feedback` table with item ID.
-7. Write `README.md` (setup, env vars, deploy) and `docs/runbook.md`.
-8. Pilot plan: onboard 3–10 students; track time saved per module, "did you double-check?" survey, week-2 return rate, number of feedback flags per 100 items.
+1. Create `eval/golden/<doc>.yaml` with about 50 hand-marked facts per sample PDF: `{type, expected_value, page_pdf, quote}` for dosages, lab values and red flags, plus 10 Q&A pairs (5 out of scope).
+2. `eval/run_eval.py` writes `eval/report.md` with:
+   - citation validity (quote exists on the cited page)
+   - numeric fidelity (displayed doses and values equal the source)
+   - coverage (share of golden facts found)
+   - refusal correctness (out-of-scope → `not_found`)
+   - intuition safety (zero digits or drug names)
+   - tokens and wall-clock time per document, and provider mix (Gemini vs Groq)
+3. Thresholds (change only with a written reason):
+   - citation validity ≥ 95%
+   - numeric fidelity ≥ 98%
+   - intuition safety = 100%
+   - refusal correctness ≥ 95%
+   - coverage ≥ 70% (informational for MVP)
+4. If dosage fidelity is low, show the verbatim source quote for dosage and lab items instead of a rewritten cell.
+5. Add a short eval smoke test to CI with a small sample. Use only fake or public-domain text in the repo.
 
-**Acceptance:** Full user journey (signup → upload → dashboard → ask → study) passes a Playwright e2e on mobile viewport; pilot checklist ready.
+**Acceptance:** the report is generated and meets the thresholds, or has a written mitigation.
+
+---
+
+### Phase 9 — Hardening, keep-alive, pilot
+
+**Goal:** ready for 3–10 pilot users, and the free stack stays free and awake in study hours.
+
+**Steps**
+
+1. **Security:** RLS tests, service key only on the worker, JWT checks, magic-byte check, page and size limits, rate limits, CORS limited to the web origin, short-lived signed URLs.
+2. **Observability:** structured logs in the worker, an error boundary in the web app, a simple admin page (service-role only) with jobs, failures and tokens per user.
+3. **Quota UX:** a clear "Daily free limit reached. Continue tomorrow." card that shows what is done, with a Continue button.
+4. **Cold-start handling:** ping `/health` on app open and show the wake-up message.
+5. **Onboarding (3 screens):** Source vs Derived vs Intuition; the study-aid disclaimer; free-tier privacy ("Uploaded pages may be reviewed by Google to improve its products. Upload only material you may share."). Accept once and store it. State that Groq does not train on inputs.
+6. **Feedback:** a "Wrong / unclear" button on every item writes to a `feedback` table.
+7. **Keep-alive cron** (`.github/workflows/keepalive.yml`). Rules checked 21 Dec 2026:
+   - GitHub schedules run at most every 5 minutes, in UTC by default (an optional per-entry `timezone:` exists since March 2026; UTC is safer).
+   - They run only from the default branch. Runs can be late or dropped at busy times, and the top of the hour is busy, so avoid minute `0`.
+   - On a public repo, schedules turn off after 60 days with no repo activity.
+   - Ping every 10 minutes only in her study hours. Example (UTC) for 06:00–08:00 and 21:00–01:00 IST:
+     ```yaml
+     on:
+       schedule:
+         - cron: "2-59/10 0-2,15-19 * * *"
+       workflow_dispatch:
+     jobs:
+       ping:
+         runs-on: ubuntu-latest
+         steps:
+           - run: curl -fsS --max-time 90 "${{ secrets.WORKER_URL }}/health"
+     ```
+   - Study hours only, because Render gives 750 instance hours a month: 24/7 pinging would use about 744 hours and leave no room, while about 7 hours a day uses about 217 hours.
+   - Add a free uptime monitor as a backup ping (check its current free plan), because GitHub runs can be late or dropped. The ping also touches Supabase through the worker, which helps against the 7-day pause.
+8. **Runbook and README:** how to swap `GEMINI_API_KEY` or `GROQ_API_KEY`, change models, re-check limits, delete data, recover from sleep or quota errors. Show storage used in Settings and delete finished modules.
+9. **Pilot:** onboard 3–10 users. Track time saved per module, "did you double-check?" survey, week-2 return rate, and flags per 100 items.
+
+**Acceptance**
+
+- A full Playwright e2e on a mobile viewport passes: sign-up → upload → dashboard → ask → study.
+- The keep-alive run has no gap longer than 15 minutes in study hours for 3 days.
+- Render monthly usage stays under 400 instance hours.
+- The worker wakes from sleep when the app opens.
+- `README.md`, `docs/runbook.md` and `docs/free-tier-limits.md` are current.
+
+---
+
+### Phase 10 — Cost-free extras (from `SUGGESTIONS.md`)
+
+**Goal:** add the extra study features in the order that adds little or no cost and cannot weaken fact checking. Each step is a small release with its own check.
+
+**Steps**
+
+1. **Exam countdown and nightly plan** (no LLM): exam date per subject, a simple plan from sections and due cards, "Tonight" card on the home screen.
+2. **Five-minute revision mode** (no LLM): verified high-yield items, one at a time, swipe to move.
+3. **Listen mode** (no LLM): browser `SpeechSynthesis` reads key points aloud. Works offline on most phones.
+4. **Mind maps** (no LLM): render verified key points as a map with Markmap (free, open source) or Mermaid. Each node opens its source quote. Never add a node from text that failed verification.
+5. **"Explain simply" box** (cheap LLM): `GEMINI_MODEL_FAST`. Show it in a separate dashed box titled "Simple explanation — not for exam quoting". Apply the intuition rules (Section 12.5): no digits, units, doses or drug names not present in the section's source items. Cache one result per item.
+6. **Weak-topic tracker** (no LLM): count "Again" cards and quiz mistakes, show "Revise these tonight".
+7. **Anki export** (no LLM): download a TSV with front, back and page reference. Anki imports text files for free.
+8. **Previous-year question mapping** (reuse retrieval, small LLM use): upload an old question paper, split by question number, find the closest chunks with the existing retrieval, count repeated chapters, show "frequently asked". Run once per paper and cache the result.
+9. **Only after all above:** Telegram bot (free Bot API; nightly reminder and card of the day via a scheduled workflow), explanations in her first language (simple box only; quotes stay in the PDF language), and search across all PDFs. Each is a new short phase with its own acceptance check.
+
+**Acceptance for each step**
+
+- No new unverified fact can appear; "Explain simply" items pass the intuition rules in tests.
+- No LLM call where plain code works.
+- Works on a phone, and with a cached dashboard offline where it makes sense.
+- Tests exist for new mapping and export logic. Record token use before and after.
+
+---
 
 ## 15. Testing and Evaluation Plan
 
@@ -987,10 +1221,11 @@ Steps:
 
 | Service | Check | Mitigation |
 |---|---|---|
-| **Gemini API** | Requests per minute, tokens per minute and per day, model availability, and whether free-tier inputs may be used to improve Google products | Rate limiter and daily budget guard; process section by section; cache by file hash; resume after quota resets; tell pilot users plainly about data-use terms. If privacy is unacceptable for licensed content, document the paid-tier alternative |
+| **Gemini API** | Exact free RPM/RPD are shown only in AI Studio per project (not published). Free models change; check the pricing page. Free-tier content may be used to improve Google products. Daily reset at midnight Pacific (about 12:30–13:30 IST) | Rate limiter and daily budget guard; process section by section; cache by file hash; resume after quota resets; tell pilot users plainly about data-use terms. If privacy is unacceptable for licensed content, document the paid-tier alternative |
+| **Groq (fallback)** | Free plan about 10–30 RPM, 100–1,000 RPD, 8K TPM, 200K TPD; read today's numbers on the console Limits page. Does not train on inputs | Use only for RAG answers and short prompts when Gemini is out of quota; send at most 5 chunks of ≤ 600 tokens per RAG call |
 | **Vercel Hobby** | Function timeout, non-commercial restriction | No heavy work on Vercel; all processing on the worker; the pilot is non-commercial |
-| **Supabase Free** | DB size, storage size, max upload size, project pause on inactivity, Realtime limits | Enforce `MAX_PDF_MB`; periodic keep-alive; clean up old data; poll as a fallback when Realtime is limited |
-| **Render / HF Spaces Free** | Idle sleep, RAM/CPU limits, ephemeral disk | Keep memory low (stream pages, no full-document images in RAM); `/health` pinging; persist nothing locally; process pages in small batches |
+| **Supabase Free** | 2 projects, 500 MB database, **1 GB storage**, pauses after 7 days idle, Realtime limits | Enforce `MAX_PDF_MB=25`; show storage used; delete finished modules; keep-alive ping in study hours; poll as a fallback when Realtime is limited |
+| **Render Free** (Hugging Face Spaces Docker is not free for a free account) | 0.1 CPU, 512 MB RAM, 750 instance hours/month, sleeps after 15 min without inbound traffic, about 1 min wake-up, no persistent disk | Bind `0.0.0.0` and `$PORT`; web polls job progress every 20 s while a job runs; keep-alive cron only in study hours (about 217 h/month); keep memory low (one page at a time, no full-document images in RAM); persist nothing locally |
 | **Overall** | Total tokens per PDF × PDFs per user × users | Add a cost model script `scripts/estimate_tokens.py`; show an upload warning if a PDF would exceed the user's remaining daily budget |
 
 Treat "100% free tier" as a **pilot constraint**, not a product promise.
