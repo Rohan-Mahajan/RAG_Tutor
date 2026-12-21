@@ -1,0 +1,27 @@
+# dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# build output
+.next/
+out/
+dist/
+
+# secrets and local env files (keep the examples)
+.env
+.env.*
+!.env.example
+!.env.local.example
+.env.local
+!.env.local.example
+
+# sample PDFs are often copyrighted; do not commit them
+eval/samples/*
+!eval/samples/.gitkeep
+
+# tooling
+.vercel
+.DS_Store
+*.tsbuildinfo
