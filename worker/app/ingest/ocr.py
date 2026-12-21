@@ -240,6 +240,42 @@ def _gemini_cached(
     return data, 1
 
 
+def gemini_vision_page(
+    page,
+    page_no: int,
+    file_hash: str,
+    *,
+    dpi: int | None = None,
+    use_cache: bool = True,
+) -> OcrResult:
+    """Transcribe one page with Gemini vision (table-heavy page route).
+
+    Used when the text path fails on a table-heavy page. Raises when
+    GEMINI_API_KEY is not set.
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set")
+    dpi = dpi or ocr_dpi()
+    started = time.perf_counter()
+    png, _image = rasterize_page(page, dpi)
+    gem, calls = _gemini_cached(file_hash, page_no, png, api_key, use_cache)
+    text = gem["text"]
+    return OcrResult(
+        text=text,
+        source=SOURCE_GEMINI,
+        words=len(text.split()),
+        mean_confidence=None,
+        psm=None,
+        dpi=dpi,
+        seconds=round(time.perf_counter() - started, 2),
+        cached=bool(gem.get("cached")),
+        gemini_calls=calls,
+        poor=not text,
+        note="table-heavy page: used Gemini vision",
+    )
+
+
 def is_poor_quality(words: int, mean_conf: float | None) -> bool:
     """Poor OCR: too few words or mean confidence below the threshold."""
     if words < MIN_OCR_WORDS:

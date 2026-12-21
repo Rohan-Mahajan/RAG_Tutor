@@ -15,14 +15,18 @@ Last run: 21 Dec 2026
   `GEMINI_API_KEY` is set. OCR results are cached by file hash, page and options.
 - `worker/app/ingest/tables.py`: pdfplumber table rows. Confident tables are
   kept (at least 2 rows, 2 columns, 50% filled cells); low-confidence tables
-  are dropped and the plain text is kept.
+  are dropped and the plain text is kept. A table-heavy page whose native text
+  is too short (under 100 chars) is routed to Gemini vision when
+  `GEMINI_API_KEY` is set; without a key the page keeps its text and the
+  report notes the skip.
 - `worker/app/ingest/pagemap.py`: PDF page labels first, then a lone page
   number in the header or footer text, else null.
 - `worker/app/ingest/spike.py`: CLI `python -m app.ingest.spike file.pdf`
   prints per-page stats and writes `report.json`.
-- `worker/tests/test_ingest.py`: 10 tests. They cover native extraction, scan
-  detection, table helpers, pagemap, OCR cache and the Gemini fallback path
-  (mocked). Tesseract itself is not needed to run the tests.
+- `worker/tests/test_ingest.py`: 12 tests. They cover native extraction, scan
+  detection, table helpers, pagemap, OCR cache, the Gemini fallback path and
+  the table-heavy page route to Gemini vision (mocked). Tesseract itself is
+  not needed to run the tests.
 
 ## Samples used
 

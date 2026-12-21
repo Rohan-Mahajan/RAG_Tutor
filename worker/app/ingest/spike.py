@@ -10,6 +10,8 @@ a summary. For each page it does:
   1. Native text with PyMuPDF, plus char and image counts.
   2. Table rows with pdfplumber (confident tables only).
   3. OCR for scanned pages: Tesseract first, Gemini vision when quality is poor.
+     A table-heavy page whose native text is too short is routed to Gemini
+     vision (when GEMINI_API_KEY is set).
   4. Printed page label from PDF page labels or header/footer text.
 
 Options: --out PATH, --dpi N, --max-pages N, --no-cache, --no-gemini, --quiet.
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -126,6 +129,27 @@ def run_spike(
                     ocr_seconds += page_ocr_seconds
                     ocr_pages += 1
                     table_like = table_like or tables.looks_table_like(text_final)
+                elif table_like and not extract.is_readable(extracted.text):
+                    # Text path failed on a table-heavy page: route to Gemini vision.
+                    if use_gemini and os.environ.get("GEMINI_API_KEY", "").strip():
+                        result = ocr.gemini_vision_page(
+                            fitz_page,
+                            page_no,
+                            file_hash,
+                            dpi=dpi,
+                            use_cache=use_cache,
+                        )
+                        text_source = result.source
+                        text_final = result.text
+                        ocr_words = result.words
+                        page_ocr_seconds = result.seconds
+                        ocr_cached = result.cached
+                        gemini_calls += result.gemini_calls
+                        note = result.note
+                        if result.poor:
+                            note = "table-heavy page: Gemini vision returned empty text"
+                    else:
+                        note = "table-heavy page has little text; Gemini vision skipped"
                 elif table_result.confident:
                     note = "confident table rows kept"
 

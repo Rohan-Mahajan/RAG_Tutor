@@ -173,6 +173,55 @@ def test_ocr_gemini_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert result.poor is False
 
 
+def test_gemini_vision_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = _make_scan_pdf(tmp_path / "scan.pdf")
+    monkeypatch.setenv("OCR_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    calls = {"count": 0}
+
+    def fake_gemini(png, key):
+        calls["count"] += 1
+        return "| Drug | Dose |\n| --- | --- |\n| Paracetamol | 500 mg |"
+
+    monkeypatch.setattr(ocr, "_run_gemini_vision", fake_gemini)
+
+    with pymupdf.open(str(pdf)) as doc:
+        first = ocr.gemini_vision_page(doc[0], 1, "abc123hash", dpi=150, use_cache=True)
+        second = ocr.gemini_vision_page(doc[0], 1, "abc123hash", dpi=150, use_cache=True)
+
+    assert first.source == "ocr_gemini"
+    assert first.gemini_calls == 1
+    assert first.cached is False
+    assert "Paracetamol" in first.text
+    assert "table-heavy" in first.note
+    assert second.gemini_calls == 0
+    assert second.cached is True
+    assert calls["count"] == 1
+
+
+def test_spike_table_route_skips_without_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    pdf = tmp_path / "table.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    rows = ["A    500 mg    2    3", "B    250 mg    1    4", "C    100 mg    3    2", "D    50 mg    1    5"]
+    for i, row in enumerate(rows):
+        page.insert_text((40, 60 + i * 16), row, fontsize=9)
+    doc.save(str(pdf))
+    doc.close()
+
+    out = tmp_path / "report.json"
+    assert spike.main([str(pdf), "--out", str(out), "--quiet", "--no-gemini"]) == 0
+    import json
+
+    stats = json.loads(out.read_text(encoding="utf-8"))["pages"][0]
+    assert stats["table_like"] is True
+    assert stats["text_source"] == "native"
+    assert "Gemini vision skipped" in stats["note"]
+
+
 def test_spike_writes_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     pdf = _make_text_pdf(tmp_path / "sample.pdf", pages=1)
     out = tmp_path / "report.json"
