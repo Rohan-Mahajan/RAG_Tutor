@@ -1,0 +1,1 @@
+"""NurseDeck worker application."""
