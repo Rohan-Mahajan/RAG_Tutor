@@ -1,0 +1,20 @@
+# Keep NurseDeck worker awake during study hours
+# Worker is on Render Free tier which sleeps after 15 minutes of inactivity
+# This cron pings the worker to keep it awake during likely study hours
+
+on:
+  schedule:
+    # Ping every 10 minutes during study hours
+    # Example: 06:00-08:00 and 21:00-01:00 IST = 00:30-02:30 and 15:30-19:30 UTC
+    - cron: "2-59/10 0-2,15-19 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping worker health endpoint
+        run: |
+          curl -fsS --max-time 90 "${{ secrets.WORKER_URL }}/health"
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}

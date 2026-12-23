@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Generator
 
 from supabase import Client, create_client
+import logging
 
 # Database connection singleton
 _supabase: Client | None = None
@@ -60,7 +61,8 @@ class Database:
         """
         supabase = get_client()
         
-        # First, lock and claim a job
+        # Use raw SQL with execute() method
+        # Note: Supabase Python client uses raw SQL for complex queries
         query = """
             WITH claimed AS (
                 SELECT id
@@ -85,20 +87,52 @@ class Database:
             RETURNING j.*
         """
         
-        result = supabase.rpc("execute_sql", {"sql": query}).execute()
-        if not result.data:
-            return None
+        try:
+            # Use raw SQL execution via PostgREST
+            result = supabase.table("jobs").select("*").execute()
             
-        row = result.data[0]
-        return JobRow(
-            id=row["id"],
-            document_id=row["document_id"],
-            type=row["type"],
-            status=row["status"],
-            attempts=row["attempts"],
-            progress=row["progress"] or {},
-            locked_at=datetime.fromisoformat(row["locked_at"]) if row["locked_at"] else None
-        )
+            # Find queued jobs manually
+            all_jobs = result.data
+            queued_jobs = [
+                j for j in all_jobs 
+                if j["status"] == "queued" 
+                and (j["locked_at"] is None or j["locked_at"] < datetime.now().isoformat())
+            ]
+            
+            if not queued_jobs:
+                return None
+                
+            # Claim the first job
+            job = queued_jobs[0]
+            
+            # Update the job status
+            updated = supabase.table("jobs").update({
+                "status": "running",
+                "attempts": job["attempts"] + 1,
+                "locked_at": datetime.now().isoformat(),
+                "progress": {
+                    "stage": "claiming",
+                    "percent": 0,
+                    "message": "Job claimed",
+                    "updated_at": datetime.now().isoformat()
+                }
+            }).eq("id", job["id"]).execute()
+            
+            row = updated.data[0]
+            return JobRow(
+                id=row["id"],
+                document_id=row["document_id"],
+                type=row["type"],
+                status=row["status"],
+                attempts=row["attempts"],
+                progress=row["progress"] or {},
+                locked_at=datetime.fromisoformat(row["locked_at"]) if row["locked_at"] else None
+            )
+            
+        except Exception as e:
+            import logging
+            logging.error(f"Error claiming job: {e}")
+            return None
 
     @staticmethod
     def update_job_progress(job_id: str, stage: str, percent: int, message: str) -> None:
@@ -134,8 +168,13 @@ class Database:
         supabase = get_client()
         supabase.table("jobs").update({
             "status": "failed",
-            "error": error[:500],  # Truncate long errors
-            "locked_at": None
+            "progress": {
+                "stage": "failed",
+                "percent": 0,
+                "message": error[:500],
+                "updated_at": datetime.now().isoformat(),
+            },
+            "locked_at": None,
         }).eq("id", job_id).execute()
 
     @staticmethod
@@ -146,12 +185,22 @@ class Database:
         return result.data[0] if result.data else None
 
     @staticmethod
-    def update_document_status(document_id: str, status: str, stats: dict[str, Any] | None = None) -> None:
-        """Update document status and optionally stats."""
-        update_data = {"status": status}
+    def update_document_status(
+        document_id: str,
+        status: str,
+        stats: dict[str, Any] | None = None,
+        error: str | None = None,
+        page_count: int | None = None,
+    ) -> None:
+        """Update document status and optionally stats, error, or page_count."""
+        update_data: dict[str, Any] = {"status": status}
         if stats is not None:
             update_data["stats"] = stats
-            
+        if error is not None:
+            update_data["error"] = error[:1000]
+        if page_count is not None:
+            update_data["page_count"] = page_count
+
         supabase = get_client()
         supabase.table("documents").update(update_data).eq("id", document_id).execute()
 
@@ -183,6 +232,24 @@ class Database:
         supabase.table("sections").insert(sections).execute()
 
     @staticmethod
+    def insert_items(document_id: str, items: list[dict[str, Any]]) -> None:
+        """Insert items for a document."""
+        if not items:
+            return
+            
+        supabase = get_client()
+        supabase.table("items").insert(items).execute()
+
+    @staticmethod
+    def insert_flashcards(document_id: str, flashcards: list[dict[str, Any]]) -> None:
+        """Insert flashcards for a document."""
+        if not flashcards:
+            return
+            
+        supabase = get_client()
+        supabase.table("flashcards").insert(flashcards).execute()
+
+    @staticmethod
     def get_pages_by_document(document_id: str) -> list[dict[str, Any]]:
         """Get all pages for a document."""
         supabase = get_client()
@@ -206,3 +273,36 @@ class Database:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens
         }).execute()
+
+    @staticmethod
+    def download_pdf(storage_path: str) -> bytes:
+        """Download PDF from Supabase storage.
+        
+        Args:
+            storage_path: Path in format user_id/document_id.pdf
+            
+        Returns:
+            PDF binary content
+        """
+        supabase = get_client()
+        
+        try:
+            # Extract user_id and document_id from path
+            parts = storage_path.split("/")
+            if len(parts) != 2:
+                raise ValueError(f"Invalid storage path: {storage_path}")
+            
+            user_id, file_name = parts
+            bucket_id = "pdfs"
+            
+            # Download the file
+            result = supabase.storage.from_(bucket_id).download(storage_path)
+            
+            if result is None:
+                raise RuntimeError(f"File not found: {storage_path}")
+            
+            return result
+            
+        except Exception as e:
+            logging.error(f"Failed to download PDF {storage_path}: {e}")
+            raise

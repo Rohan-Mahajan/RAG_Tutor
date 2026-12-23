@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import logging
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -44,31 +45,48 @@ class IngestProcessor:
     ) -> dict[str, Any]:
         """Process a PDF ingestion job."""
         # Check if already processed
+        logger.info(f"[ingest] Starting document={document_id} storage_path={storage_path}")
         existing_pages = Database.get_pages_by_document(document_id)
         if existing_pages:
-            logger.info(f"Document {document_id} already has {len(existing_pages)} pages, skipping extraction")
+            logger.info(f"[ingest] Document {document_id} already has {len(existing_pages)} pages, skipping extraction")
             pages_data = existing_pages
         else:
             # Download and process PDF
             pages_data = await self._extract_and_store_pages(
                 job_id, document_id, user_id, storage_path, file_hash
             )
-        
-        # Create chunks
-        Database.update_job_progress(job_id, "chunking", 40, "Creating text chunks")
-        chunks = await self._create_chunks(document_id, pages_data)
-        
-        # Generate embeddings
-        Database.update_job_progress(job_id, "embedding", 60, "Generating embeddings")
-        await self._generate_embeddings(document_id, chunks)
-        
-        # Detect outline
-        Database.update_job_progress(job_id, "outline", 80, "Detecting document structure")
-        sections = await self._detect_outline(document_id, pages_data)
-        
+            logger.info(f"[ingest] Extracted and stored {len(pages_data)} pages for document {document_id}")
+
+        # Create chunks (skip if already chunked)
+        supabase = Database.get_client()
+        existing_chunks = supabase.table("chunks").select("id, page_start, page_end, content").eq("document_id", document_id).execute().data or []
+        if existing_chunks:
+            logger.info(f"[ingest] Document {document_id} already has {len(existing_chunks)} chunks, skipping chunking/embedding")
+            chunks = existing_chunks
+        else:
+            Database.update_job_progress(job_id, "chunking", 40, "Creating text chunks")
+            chunks = await self._create_chunks(document_id, pages_data)
+
+            # Generate embeddings
+            Database.update_job_progress(job_id, "embedding", 60, "Generating embeddings")
+            await self._generate_embeddings(document_id, chunks)
+
+        # Detect outline (skip if sections already exist)
+        existing_sections = supabase.table("sections").select("*").eq("document_id", document_id).order("ordinal").execute().data or []
+        if existing_sections:
+            logger.info(f"[ingest] Document {document_id} already has {len(existing_sections)} sections, skipping outline")
+            sections = existing_sections
+        else:
+            Database.update_job_progress(job_id, "outline", 80, "Detecting document structure")
+            sections = await self._detect_outline(document_id, pages_data)
+
         # Mark outline ready
-        Database.update_document_status(document_id, "outline_ready")
+        Database.update_document_status(document_id, "outline_ready", page_count=len(pages_data))
         Database.update_job_progress(job_id, "complete", 90, "Ready for synthesis")
+        logger.info(
+            f"[ingest] Finished ingest stage for document={document_id}: "
+            f"pages={len(pages_data)}, chunks={len(chunks)}, sections={len(sections)}"
+        )
         
         return {
             "page_count": len(pages_data),
@@ -88,7 +106,12 @@ class IngestProcessor:
         """Download PDF, extract/OCR pages, and store in database."""
         # Download PDF from storage
         Database.update_job_progress(job_id, "download", 10, "Downloading PDF")
-        pdf_path = await self._download_pdf(storage_path)
+        pdf_bytes = Database.download_pdf(storage_path)
+        
+        # Save to temporary file
+        temp_dir = Path(tempfile.gettempdir())
+        pdf_path = temp_dir / f"temp_{hashlib.md5(storage_path.encode()).hexdigest()}.pdf"
+        pdf_path.write_bytes(pdf_bytes)
         
         try:
             # Extract pages
@@ -206,13 +229,13 @@ class IngestProcessor:
         
         # Prepare for database insertion
         chunk_data = []
-        for chunk in chunks:
+        for i, chunk in enumerate(chunks):
             chunk_data.append({
+                "id": str(uuid.uuid4()),  # Generate UUID for chunk
                 "document_id": document_id,
                 "page_start": chunk.page_start,
                 "page_end": chunk.page_end,
                 "content": chunk.text,
-                "embedding": None,  # Will be filled later
             })
         
         # Insert chunks
@@ -223,20 +246,27 @@ class IngestProcessor:
 
     async def _generate_embeddings(self, document_id: str, chunks: list[dict]) -> None:
         """Generate embeddings for chunks."""
-        # Get chunk texts
+        if not chunks:
+            logger.warning(f"[ingest] No chunks to embed for document {document_id}")
+            return
+
         chunk_texts = [chunk["content"] for chunk in chunks]
         chunk_ids = [chunk["id"] for chunk in chunks]
-        
-        # Generate embeddings
+
+        logger.info(f"[ingest] Generating embeddings for {len(chunk_texts)} chunks (document={document_id})")
         embeddings = await generate_embeddings(chunk_texts)
-        
-        # Update chunks with embeddings
+
+        supabase = Database.get_client()
+        updated_count = 0
         for chunk_id, embedding in zip(chunk_ids, embeddings):
-            # TODO: Update chunk embeddings in database
-            # For now, we'll just log
-            pass
-        
-        logger.info(f"Generated embeddings for {len(embeddings)} chunks")
+            if embedding:
+                try:
+                    supabase.table("chunks").update({"embedding": embedding}).eq("id", chunk_id).execute()
+                    updated_count += 1
+                except Exception as e:
+                    logger.error(f"[ingest] Failed to update chunk {chunk_id} with embedding: {e}")
+
+        logger.info(f"[ingest] Updated embeddings for {updated_count}/{len(chunks)} chunks")
 
     async def _detect_outline(self, document_id: str, pages_data: list[dict]) -> list[dict[str, Any]]:
         """Detect document outline/sections."""

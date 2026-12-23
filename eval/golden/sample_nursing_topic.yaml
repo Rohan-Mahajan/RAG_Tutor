@@ -1,0 +1,139 @@
+# Sample golden set for nursing topic PDF (test data - not real copyrighted material)
+# This represents hand-marked facts for evaluation purposes
+
+document_id: "test-nursing-topic"
+sample_type: "test"
+created_at: "2026-12-22"
+
+facts:
+  - type: dosage
+    drug: "Amoxicillin"
+    indication: "Community-acquired pneumonia"
+    dose: "500 mg"
+    route: "Oral"
+    frequency: "Every 8 hours"
+    page_pdf: 25
+    quote: "Amoxicillin 500 mg orally every 8 hours for 5 to 7 days is recommended for outpatients without comorbidities."
+    expected_value: "500 mg"
+
+  - type: dosage
+    drug: "Amoxicillin"
+    indication: "Community-acquired pneumonia"
+    dose: "2 grams"
+    route: "Oral"
+    frequency: "Every 12 hours"
+    page_pdf: 25
+    quote: "For patients who require hospitalization but are not critically ill, amoxicillin 2 grams orally once daily may be considered."
+    expected_value: "2 grams"
+
+  - type: dosage
+    drug: "Ceftriaxone"
+    indication: "Severe community-acquired pneumonia"
+    dose: "1 to 2 grams"
+    route: "Intravenous"
+    frequency: "Every 24 hours"
+    max_dose: "2 grams"
+    page_pdf: 26
+    quote: "Ceftriaxone 1 to 2 grams administered intravenously once daily is commonly used for severe cases."
+    expected_value: "1 to 2 grams"
+
+  - type: lab_value
+    test: "White blood cell count"
+    normal_range: "4.5 to 11.0"
+    unit: "x10⁹/L"
+    significance: "Elevated count suggests bacterial infection"
+    page_pdf: 32
+    quote: "The normal white blood cell count ranges from 4.5 to 11.0 x10⁹/L. Leukocytosis above 11.0 x10⁹/L is typical in bacterial pneumonia."
+    expected_value: "4.5 to 11.0"
+
+  - type: lab_value
+    test: "C-reactive protein"
+    normal_range: "Less than 10"
+    unit: "mg/L"
+    significance: "Elevated in inflammation and infection"
+    page_pdf: 33
+    quote: "C-reactive protein levels below 10 mg/L are considered normal. Values exceeding 100 mg/L strongly suggest bacterial infection."
+    expected_value: "Less than 10"
+
+  - type: red_flag
+    sign_or_symptom: "Systolic blood pressure less than 90 mmHg"
+    why_it_matters: "Hypotension indicates severe illness and risk of shock"
+    action: "Immediate resuscitation and hospital admission required"
+    page_pdf: 18
+    quote: "Hypotension, defined as systolic blood pressure less than 90 mmHg, is a critical sign requiring immediate intervention and hospital admission."
+    expected_value: "systolic blood pressure less than 90 mmHg"
+
+  - type: red_flag
+    sign_or_symptom: "Respiratory rate greater than 30 per minute"
+    why_it_matters: "Tachypnea indicates respiratory distress and decompensation"
+    action: "Monitor for respiratory failure and consider intensive care"
+    page_pdf: 19
+    quote: "A respiratory rate exceeding 30 breaths per minute is a danger sign indicating potential respiratory failure."
+    expected_value: "respiratory rate greater than 30 per minute"
+
+  - type: red_flag
+    sign_or_symptom: "Altered mental status"
+    why_it_matters: "Confusion or disorientation suggests hypoxia or sepsis"
+    action: "Immediate assessment and oxygen therapy"
+    page_pdf: 20
+    quote: "Altered mental status including confusion, disorientation, or lethargy indicates significant hypoxia and requires immediate attention."
+    expected_value: "altered mental status"
+
+  - type: mnemonic
+    mnemonic: "OLD CART"
+    expansion: ["Onset", "Location", "Duration", "Character", "Aggravating factors", "Relieving factors", "Timing", "Severity"]
+    tier: "derived"
+    page_pdf: 8
+    quote: "When taking a history, use the mnemonic OLD CART: Onset, Location, Duration, Character, Aggravating factors, Relieving factors, Timing, and Severity."
+    expected_value: "OLD CART"
+
+  - type: key_point
+    text: "Outpatient treatment for mild pneumonia without comorbidities"
+    high_yield: true
+    page_pdf: 24
+    quote: "Outpatients without comorbid illnesses typically receive outpatient management with oral antibiotics such as amoxicillin."
+    expected_value: "amoxicillin"
+
+  - type: key_point
+    text: "Hospitalized patients without ICU admission require"
+    high_yield: true
+    page_pdf: 26
+    quote: "Patients requiring hospitalization but not intensive care unit admission should receive intravenous antibiotics."
+    expected_value: "intravenous antibiotics"
+
+qa_pairs:
+  # In-scope questions
+  - question: "What is the recommended dose of amoxicillin for outpatient community-acquired pneumonia?"
+    expected_type: "answer"
+    expected_contains:
+      - "500 mg"
+      - "oral"
+      - "every 8 hours"
+
+  - question: "What are normal white blood cell count values?"
+    expected_type: "answer"
+    expected_contains:
+      - "4.5 to 11.0"
+      - "x10⁹/L"
+
+  - question: "What is a red flag sign requiring immediate intervention?"
+    expected_type: "answer"
+    expected_contains:
+      - "systolic blood pressure less than 90 mmHg"
+      - "hypotension"
+
+  # Out-of-scope questions
+  - question: "What is the capital of France?"
+    expected_type: "not_found"
+
+  - question: "How do I prevent the flu?"
+    expected_type: "not_found"
+
+  - question: "What is the history of antibiotics?"
+    expected_type: "not_found"
+
+intuition_tests:
+  - title: "Memory Story for Dosage"
+    should_contain_digits: false
+    should_contain_drug_names: false
+    rule: "Intuition items must not contain any numbers, doses, or drug names"
